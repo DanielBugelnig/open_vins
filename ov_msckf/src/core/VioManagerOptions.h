@@ -100,6 +100,12 @@ struct VioManagerOptions {
   /// The path to the file we will record the timing information into
   std::string record_timing_filepath = "ov_msckf_timing.txt";
 
+  /// OASIS: log every feature decision with its semantic class (ov_core/src/utils/FeatureEvents.h)
+  bool record_feature_events = false;
+
+  /// OASIS: directory of feature_events.csv, feature_summary.csv, label_frames.csv
+  std::string feature_events_dir = "/tmp/ov_feature_events";
+
   /**
    * @brief This function will load print out all estimator settings loaded.
    * This allows for visual checking that everything was loaded properly from ROS/CMD parsers.
@@ -119,6 +125,8 @@ struct VioManagerOptions {
       parser->parse_config("zupt_only_at_beginning", zupt_only_at_beginning);
       parser->parse_config("record_timing_information", record_timing_information);
       parser->parse_config("record_timing_filepath", record_timing_filepath);
+      parser->parse_config("record_feature_events", record_feature_events, false);
+      parser->parse_config("feature_events_dir", feature_events_dir, false);
     }
     PRINT_DEBUG("  - dt_slam_delay: %.1f\n", dt_slam_delay);
     PRINT_DEBUG("  - zero_velocity_update: %d\n", try_zupt);
@@ -128,6 +136,7 @@ struct VioManagerOptions {
     PRINT_DEBUG("  - zupt_only_at_beginning?: %d\n", zupt_only_at_beginning);
     PRINT_DEBUG("  - record timing?: %d\n", (int)record_timing_information);
     PRINT_DEBUG("  - record timing filepath: %s\n", record_timing_filepath.c_str());
+    PRINT_DEBUG("  - record feature events?: %d (%s)\n", (int)record_feature_events, feature_events_dir.c_str());
   }
 
   // NOISE / CHI2 ============================

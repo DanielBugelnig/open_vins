@@ -22,6 +22,7 @@
 #include "UpdaterHelper.h"
 
 #include "state/State.h"
+#include "state/StateHelper.h"
 
 #include "utils/quat_ops.h"
 
@@ -484,4 +485,45 @@ void UpdaterHelper::measurement_compress_inplace(Eigen::MatrixXd &H_x, Eigen::Ve
   assert(r <= H_x.rows());
   H_x.conservativeResize(r, H_x.cols());
   res.conservativeResize(r, res.cols());
+}
+
+UpdaterHelper::PoseSnapshot UpdaterHelper::snapshot(std::shared_ptr<State> state) {
+  PoseSnapshot ps;
+  ps.R_GtoI = state->_imu->Rot();
+  ps.p_IinG = state->_imu->pos();
+  return ps;
+}
+
+void UpdaterHelper::log_feature_contributions(std::shared_ptr<State> state, const std::vector<std::shared_ptr<Type>> &H_order,
+                                              const Eigen::MatrixXd &H, const Eigen::VectorXd &res, const std::vector<FeatRows> &rows,
+                                              const std::string &stage, const PoseSnapshot &before) {
+  auto &fevents = FeatureEvents::get();
+  if (!fevents.enabled() || rows.empty())
+    return;
+  // rows of the posterior covariance belonging to the current IMU orientation (3) and position (3), columns of H
+  std::vector<std::shared_ptr<Type>> vars = {state->_imu->q(), state->_imu->p()};
+  vars.insert(vars.end(), H_order.begin(), H_order.end());
+  Eigen::MatrixXd Prow = StateHelper::get_marginal_covariance(state, vars).block(0, 6, 6, H.cols());
+  // JPL error state: dtheta is expressed in the IMU frame; global yaw change = z of R_ItoG * dtheta
+  Eigen::Matrix3d R_ItoG = state->_imu->Rot().transpose();
+  Eigen::Matrix<double, 6, 1> dx_sum = Eigen::Matrix<double, 6, 1>::Zero();
+  for (const auto &r : rows) {
+    Eigen::MatrixXd Hj = H.middleRows(r.start, r.len);
+    Eigen::Matrix<double, 6, 1> dxj = Prow * (Hj.transpose() * res.segment(r.start, r.len)) / r.sigma_sq;
+    dx_sum += dxj;
+    FeatureEvents::Values v = r.vals;
+    v.dori = dxj.head<3>().norm() * 180.0 / M_PI;
+    v.dpos = dxj.tail<3>().norm();
+    v.dyaw = (R_ItoG * dxj.head<3>())(2) * 180.0 / M_PI;
+    v.info = Hj.squaredNorm() / r.sigma_sq;
+    fevents.event(state->_timestamp, r.featid, r.cam, stage, "accept", NAN, NAN, v);
+  }
+  // check of the decomposition: applied position change vs. sum of the per-feature corrections
+  Eigen::Vector3d dp = state->_imu->pos() - before.p_IinG;
+  FeatureEvents::Values v;
+  v.dpos = dp.norm();
+  v.dori = log_so3(state->_imu->Rot() * before.R_GtoI.transpose()).norm() * 180.0 / M_PI;
+  v.info = (double)rows.size();
+  v.value = (dx_sum.tail<3>() - dp).norm() / std::max(dp.norm(), 1e-12); // relative error, should be ~0
+  fevents.event(state->_timestamp, 0, -1, "update_total", stage, NAN, NAN, v);
 }

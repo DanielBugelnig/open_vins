@@ -27,6 +27,7 @@
 #include <unordered_map>
 
 #include "types/LandmarkRepresentation.h"
+#include "utils/FeatureEvents.h"
 
 namespace ov_type {
 class Type;
@@ -48,6 +49,34 @@ class State;
  */
 class UpdaterHelper {
 public:
+  /// OASIS: rows of one accepted feature inside a stacked (uncompressed) update
+  struct FeatRows {
+    size_t featid;
+    int cam;
+    size_t start, len;
+    double sigma_sq;
+    ov_core::FeatureEvents::Values vals; // chi2, chi2_thr, dof of its gate
+  };
+
+  /// OASIS: IMU pose before an update, to compare the logged per-feature corrections with the applied one
+  struct PoseSnapshot {
+    Eigen::Matrix3d R_GtoI;
+    Eigen::Vector3d p_IinG;
+  };
+  static PoseSnapshot snapshot(std::shared_ptr<State> state);
+
+  /**
+   * @brief OASIS: log the exact contribution of every feature to an EKF update. Call right after StateHelper::EKFUpdate.
+   *
+   * With R = blockdiag(sigma_j^2 I) the gain is K = P+ H^T R^-1 (Woodbury identity, P+ = posterior covariance), so
+   * dx = sum_j K_j r_j with K_j = P+ H_j^T / sigma_j^2. QR compression does not change P+ or dx, so H/res must be the
+   * stacked rows *before* compression. Logs per feature: dpos [m] and dori [deg] of the current IMU pose, dyaw [deg]
+   * (global z), info = ||H_j||_F^2 / sigma_j^2; plus one "update_total" row comparing sum_j dx_j with the applied change.
+   */
+  static void log_feature_contributions(std::shared_ptr<State> state, const std::vector<std::shared_ptr<ov_type::Type>> &H_order,
+                                        const Eigen::MatrixXd &H, const Eigen::VectorXd &res, const std::vector<FeatRows> &rows,
+                                        const std::string &stage, const PoseSnapshot &before);
+
   /**
    * @brief Feature object that our UpdaterHelper leverages, has all measurements and means
    */

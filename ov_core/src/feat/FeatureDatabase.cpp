@@ -22,6 +22,7 @@
 #include "FeatureDatabase.h"
 
 #include "Feature.h"
+#include "utils/FeatureEvents.h"
 #include "utils/print.h"
 
 using namespace ov_core;
@@ -57,6 +58,9 @@ bool FeatureDatabase::get_feature_clone(size_t id, Feature &feat) {
 }
 
 void FeatureDatabase::update_feature(size_t id, double timestamp, size_t cam_id, float u, float v, float u_n, float v_n) {
+
+  // OASIS: semantic class of every observation (no-op unless record_feature_events)
+  FeatureEvents::get().observe(id, cam_id, timestamp, u, v);
 
   // Find this feature using the ID lookup
   std::lock_guard<std::mutex> lck(mtx);

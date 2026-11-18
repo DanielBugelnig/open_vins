@@ -56,6 +56,16 @@ launch_args = [
         description="where record_timing_information writes the timings (absolute path)",
     ),
     DeclareLaunchArgument(
+        name="record_feature_events",
+        default_value="false",
+        description="log every feature decision with its segmentation class (needs /<cam>/segmentation topics)",
+    ),
+    DeclareLaunchArgument(
+        name="feature_events_dir",
+        default_value="/tmp/ov_feature_events",
+        description="where record_feature_events writes feature_events.csv, feature_summary.csv, label_frames.csv",
+    ),
+    DeclareLaunchArgument(
         name="save_total_state",
         default_value="false",
         description="record the total state with calibration and features to a txt file",
@@ -142,6 +152,8 @@ def launch_setup(context):
             {"use_klt": LaunchConfiguration("use_klt")},
             {"record_timing_information": LaunchConfiguration("record_timing_information")},
             {"record_timing_filepath": LaunchConfiguration("record_timing_filepath")},
+            {"record_feature_events": LaunchConfiguration("record_feature_events")},
+            {"feature_events_dir": LaunchConfiguration("feature_events_dir")},
             {"save_total_state": LaunchConfiguration("save_total_state")},
             {"filepath_est": LaunchConfiguration("filepath_est")},
             {"filepath_std": LaunchConfiguration("filepath_std")},

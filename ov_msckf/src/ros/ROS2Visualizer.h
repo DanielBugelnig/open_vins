@@ -115,6 +115,15 @@ public:
   /// Callback for monocular cameras information
   void callback_monocular(const sensor_msgs::msg::Image::SharedPtr msg0, int cam_id0);
 
+  /// OASIS: cache segmentation masks (class id, mono8) for the feature event log
+  void callback_segmentation(const sensor_msgs::msg::Image::SharedPtr msg, int cam_id);
+
+  /// OASIS: hand the masks of this camera message to the feature event log (called right before it is processed)
+  void attach_labels(const ov_core::CameraData &message);
+
+  /// OASIS: true once every camera of this message has its mask (or waited 0.2 s of IMU time for it)
+  bool labels_ready(const ov_core::CameraData &message, double t_imu);
+
   /// Callback for synchronized stereo camera information
   void callback_stereo(const sensor_msgs::msg::Image::ConstSharedPtr msg0, const sensor_msgs::msg::Image::ConstSharedPtr msg1, int cam_id0,
                        int cam_id1);
@@ -186,6 +195,11 @@ protected:
   /// This also handles out-of-order camera measurements, which is rare, but
   /// a nice feature to have for general robustness to bad camera drivers.
   std::deque<ov_core::CameraData> camera_queue;
+
+  // OASIS: segmentation masks per camera, by timestamp
+  std::vector<rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr> subs_seg;
+  std::map<int, std::map<double, cv::Mat>> seg_cache;
+  std::mutex seg_cache_mtx;
   std::mutex camera_queue_mtx;
 
   // Last camera message timestamps we have received (mapped by cam id)

@@ -22,6 +22,7 @@
 #include "FeatureInitializer.h"
 
 #include "Feature.h"
+#include "utils/FeatureEvents.h"
 #include "utils/print.h"
 #include "utils/quat_ops.h"
 
@@ -102,6 +103,11 @@ bool FeatureInitializer::single_triangulation(std::shared_ptr<Feature> feat,
   // Then set the flag for bad (i.e. set z-axis to nan)
   if (std::abs(condA) > _options.max_cond_number || p_f(2, 0) < _options.min_dist || p_f(2, 0) > _options.max_dist ||
       std::isnan(p_f.norm())) {
+    // OASIS: reason of the rejection for the feature event log
+    FeatureEvents::get().set_fail_reason(std::isnan(p_f.norm())                         ? "tri_nan"
+                                         : std::abs(condA) > _options.max_cond_number ? "tri_cond"
+                                         : p_f(2, 0) < _options.min_dist              ? "tri_depth_near"
+                                                                                      : "tri_depth_far");
     return false;
   }
 
@@ -185,6 +191,9 @@ bool FeatureInitializer::single_triangulation_1d(std::shared_ptr<Feature> feat,
 
   // Then set the flag for bad (i.e. set z-axis to nan)
   if (p_f(2, 0) < _options.min_dist || p_f(2, 0) > _options.max_dist || std::isnan(p_f.norm())) {
+    FeatureEvents::get().set_fail_reason(std::isnan(p_f.norm())            ? "tri1d_nan"
+                                         : p_f(2, 0) < _options.min_dist ? "tri1d_depth_near"
+                                                                         : "tri1d_depth_far");
     return false;
   }
 
@@ -366,6 +375,10 @@ bool FeatureInitializer::single_gaussnewton(std::shared_ptr<Feature> feat,
   // 3. If the baseline ratio is large
   if (feat->p_FinA(2) < _options.min_dist || feat->p_FinA(2) > _options.max_dist ||
       (feat->p_FinA.norm() / base_line_max) > _options.max_baseline || std::isnan(feat->p_FinA.norm())) {
+    FeatureEvents::get().set_fail_reason(std::isnan(feat->p_FinA.norm())                                  ? "gn_nan"
+                                         : feat->p_FinA(2) < _options.min_dist                            ? "gn_depth_near"
+                                         : feat->p_FinA(2) > _options.max_dist                            ? "gn_depth_far"
+                                                                                                          : "gn_baseline");
     return false;
   }
 

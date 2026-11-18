@@ -129,7 +129,16 @@ protected:
    * If the second vector is non-empty, it will be used as an initial guess of where the keypoints are in the second image.
    */
   void perform_matching(const std::vector<cv::Mat> &img0pyr, const std::vector<cv::Mat> &img1pyr, std::vector<cv::KeyPoint> &pts0,
-                        std::vector<cv::KeyPoint> &pts1, size_t id0, size_t id1, std::vector<uchar> &mask_out);
+                        std::vector<cv::KeyPoint> &pts1, size_t id0, size_t id1, std::vector<uchar> &mask_out,
+                        std::vector<uchar> *reason_out = nullptr);
+
+  /// OASIS feature event log: pruned tracks and new detections of one camera between two frames
+  void log_detection(size_t cam_id, double t, double t_prev, const std::vector<cv::KeyPoint> &pts_before,
+                     const std::vector<size_t> &ids_before, const std::vector<cv::KeyPoint> &pts_after, const std::vector<size_t> &ids_after,
+                     const cv::Mat &img_prev, const cv::Mat &mask_prev);
+
+  /// OASIS: time of the last image of each camera (guarded by mtx_last_vars)
+  std::map<size_t, double> t_last_frame;
 
   // Parameters for our FAST grid detector
   int threshold;

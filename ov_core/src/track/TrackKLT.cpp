@@ -21,11 +21,14 @@
 
 #include "TrackKLT.h"
 
+#include <set>
+
 #include "Grider_FAST.h"
 #include "Grider_GRID.h"
 #include "cam/CamBase.h"
 #include "feat/Feature.h"
 #include "feat/FeatureDatabase.h"
+#include "utils/FeatureEvents.h"
 #include "utils/opencv_lambda_body.h"
 #include "utils/print.h"
 
@@ -112,8 +115,10 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
     std::vector<cv::KeyPoint> good_left;
     std::vector<size_t> good_ids_left;
     perform_detection_monocular(imgpyr, mask, good_left, good_ids_left);
+    log_detection(cam_id, message.timestamp, message.timestamp, {}, {}, good_left, good_ids_left, img, mask);
     // Save the current image and pyramid
     std::lock_guard<std::mutex> lckv(mtx_last_vars);
+    t_last_frame[cam_id] = message.timestamp;
     img_last[cam_id] = img;
     img_pyramid_last[cam_id] = imgpyr;
     img_mask_last[cam_id] = mask;
@@ -128,14 +133,21 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
   auto pts_left_old = pts_last[cam_id];
   auto ids_left_old = ids_last[cam_id];
   perform_detection_monocular(img_pyramid_last[cam_id], img_mask_last[cam_id], pts_left_old, ids_left_old);
+  double t_prev;
+  {
+    std::lock_guard<std::mutex> lckv(mtx_last_vars);
+    t_prev = t_last_frame.count(cam_id) ? t_last_frame.at(cam_id) : message.timestamp;
+  }
+  log_detection(cam_id, message.timestamp, t_prev, pts_last[cam_id], ids_last[cam_id], pts_left_old, ids_left_old, img_last[cam_id],
+                img_mask_last[cam_id]);
   rT3 = boost::posix_time::microsec_clock::local_time();
 
   // Our return success masks, and predicted new features
-  std::vector<uchar> mask_ll;
+  std::vector<uchar> mask_ll, reason_ll;
   std::vector<cv::KeyPoint> pts_left_new = pts_left_old;
 
   // Lets track temporally
-  perform_matching(img_pyramid_last[cam_id], imgpyr, pts_left_old, pts_left_new, cam_id, cam_id, mask_ll);
+  perform_matching(img_pyramid_last[cam_id], imgpyr, pts_left_old, pts_left_new, cam_id, cam_id, mask_ll, &reason_ll);
   assert(pts_left_new.size() == ids_left_old.size());
   rT4 = boost::posix_time::microsec_clock::local_time();
 
@@ -145,6 +157,10 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
     img_last[cam_id] = img;
     img_pyramid_last[cam_id] = imgpyr;
     img_mask_last[cam_id] = mask;
+    for (size_t i = 0; i < ids_left_old.size(); i++)
+      FeatureEvents::get().event(message.timestamp, ids_left_old.at(i), (int)cam_id, "track_end", "reset", pts_left_old.at(i).pt.x,
+                                 pts_left_old.at(i).pt.y, FeatureEvents::Values(), t_prev);
+    t_last_frame[cam_id] = message.timestamp;
     pts_last[cam_id].clear();
     ids_last[cam_id].clear();
     PRINT_ERROR(RED "[KLT-EXTRACTOR]: Failed to get enough points to do RANSAC, resetting.....\n" RESET);
@@ -156,19 +172,34 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
   std::vector<size_t> good_ids_left;
 
   // Loop through all left points
+  // OASIS: every dropped track is logged with its reason (KLT/RANSAC failures at the previous-frame pixel)
+  auto &fevents = FeatureEvents::get();
   for (size_t i = 0; i < pts_left_new.size(); i++) {
     // Ensure we do not have any bad KLT tracks (i.e., points are negative)
     if (pts_left_new.at(i).pt.x < 0 || pts_left_new.at(i).pt.y < 0 || (int)pts_left_new.at(i).pt.x >= img.cols ||
-        (int)pts_left_new.at(i).pt.y >= img.rows)
+        (int)pts_left_new.at(i).pt.y >= img.rows) {
+      fevents.event(message.timestamp, ids_left_old.at(i), (int)cam_id, "track_end",
+                    mask_ll[i] ? "oob" : (i < reason_ll.size() && reason_ll[i] == 2 ? "ransac" : "klt"), pts_left_old.at(i).pt.x,
+                    pts_left_old.at(i).pt.y, FeatureEvents::Values(), t_prev);
       continue;
+    }
     // Check if it is in the mask
     // NOTE: mask has max value of 255 (white) if it should be
-    if ((int)message.masks.at(msg_id).at<uint8_t>((int)pts_left_new.at(i).pt.y, (int)pts_left_new.at(i).pt.x) > 127)
+    if ((int)message.masks.at(msg_id).at<uint8_t>((int)pts_left_new.at(i).pt.y, (int)pts_left_new.at(i).pt.x) > 127) {
+      fevents.event(message.timestamp, ids_left_old.at(i), (int)cam_id, "track_end", "mask", pts_left_new.at(i).pt.x,
+                    pts_left_new.at(i).pt.y);
       continue;
+    }
     // If it is a good track, and also tracked from left to right
     if (mask_ll[i]) {
       good_left.push_back(pts_left_new[i]);
       good_ids_left.push_back(ids_left_old[i]);
+    } else {
+      bool ransac = i < reason_ll.size() && reason_ll[i] == 2;
+      FeatureEvents::Values vals;
+      vals.value = std::hypot(pts_left_new.at(i).pt.x - pts_left_old.at(i).pt.x, pts_left_new.at(i).pt.y - pts_left_old.at(i).pt.y);
+      fevents.event(message.timestamp, ids_left_old.at(i), (int)cam_id, "track_end", ransac ? "ransac" : "klt", pts_left_old.at(i).pt.x,
+                    pts_left_old.at(i).pt.y, vals, t_prev);
     }
   }
 
@@ -181,6 +212,7 @@ void TrackKLT::feed_monocular(const CameraData &message, size_t msg_id) {
   // Move forward in time
   {
     std::lock_guard<std::mutex> lckv(mtx_last_vars);
+    t_last_frame[cam_id] = message.timestamp;
     img_last[cam_id] = img;
     img_pyramid_last[cam_id] = imgpyr;
     img_mask_last[cam_id] = mask;
@@ -827,7 +859,8 @@ void TrackKLT::perform_detection_stereo(const std::vector<cv::Mat> &img0pyr, con
 }
 
 void TrackKLT::perform_matching(const std::vector<cv::Mat> &img0pyr, const std::vector<cv::Mat> &img1pyr, std::vector<cv::KeyPoint> &kpts0,
-                                std::vector<cv::KeyPoint> &kpts1, size_t id0, size_t id1, std::vector<uchar> &mask_out) {
+                                std::vector<cv::KeyPoint> &kpts1, size_t id0, size_t id1, std::vector<uchar> &mask_out,
+                                std::vector<uchar> *reason_out) {
 
   // We must have equal vectors
   assert(kpts0.size() == kpts1.size());
@@ -848,6 +881,8 @@ void TrackKLT::perform_matching(const std::vector<cv::Mat> &img0pyr, const std::
   if (pts0.size() < 10) {
     for (size_t i = 0; i < pts0.size(); i++)
       mask_out.push_back((uchar)0);
+    if (reason_out != nullptr)
+      reason_out->assign(pts0.size(), (uchar)3); // OASIS: too few points for RANSAC, tracker resets
     return;
   }
 
@@ -876,11 +911,43 @@ void TrackKLT::perform_matching(const std::vector<cv::Mat> &img0pyr, const std::
   for (size_t i = 0; i < mask_klt.size(); i++) {
     auto mask = (uchar)((i < mask_klt.size() && mask_klt[i] && i < mask_rsc.size() && mask_rsc[i]) ? 1 : 0);
     mask_out.push_back(mask);
+    // OASIS: 0 = good, 1 = KLT status failed, 2 = KLT ok but fundamental-matrix RANSAC outlier
+    if (reason_out != nullptr)
+      reason_out->push_back((uchar)(mask ? 0 : (!mask_klt[i] ? 1 : 2)));
   }
 
   // Copy back the updated positions
   for (size_t i = 0; i < pts0.size(); i++) {
     kpts0.at(i).pt = pts0.at(i);
     kpts1.at(i).pt = pts1.at(i);
+  }
+}
+
+void TrackKLT::log_detection(size_t cam_id, double t, double t_prev, const std::vector<cv::KeyPoint> &pts_before,
+                             const std::vector<size_t> &ids_before, const std::vector<cv::KeyPoint> &pts_after,
+                             const std::vector<size_t> &ids_after, const cv::Mat &img_prev, const cv::Mat &mask_prev) {
+  auto &fevents = FeatureEvents::get();
+  if (!fevents.enabled())
+    return;
+  // Tracks removed by perform_detection_*: same tests in the same order (edge, too close to an older track, static mask)
+  std::set<size_t> after(ids_after.begin(), ids_after.end()), before(ids_before.begin(), ids_before.end());
+  int edge = 10;
+  for (size_t i = 0; i < ids_before.size(); i++) {
+    if (after.count(ids_before.at(i)))
+      continue;
+    int x = (int)pts_before.at(i).pt.x, y = (int)pts_before.at(i).pt.y;
+    std::string reason = "prune_close";
+    if (x < edge || x >= img_prev.cols - edge || y < edge || y >= img_prev.rows - edge)
+      reason = "prune_edge";
+    else if (!mask_prev.empty() && mask_prev.at<uint8_t>(y, x) > 127)
+      reason = "prune_mask";
+    fevents.event(t, ids_before.at(i), (int)cam_id, "track_end", reason, pts_before.at(i).pt.x, pts_before.at(i).pt.y,
+                  FeatureEvents::Values(), t_prev);
+  }
+  // New corners: detected in the previous image, first database observation is in this image
+  for (size_t i = 0; i < ids_after.size(); i++) {
+    if (!before.count(ids_after.at(i)))
+      fevents.event(t, ids_after.at(i), (int)cam_id, "detect", "", pts_after.at(i).pt.x, pts_after.at(i).pt.y, FeatureEvents::Values(),
+                    t_prev);
   }
 }

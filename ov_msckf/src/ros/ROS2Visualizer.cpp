@@ -21,6 +21,8 @@
 
 #include "ROS2Visualizer.h"
 
+#include "utils/FeatureEvents.h"
+
 #include "core/VioManager.h"
 #include "ros/ROSVisualizerHelper.h"
 #include "sim/Simulator.h"
@@ -215,6 +217,19 @@ void ROS2Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
           cam_topic, 10, [this, i](const sensor_msgs::msg::Image::SharedPtr msg0) { callback_monocular(msg0, i); });
       subs_cam.push_back(sub);
       PRINT_INFO("subscribing to cam (mono): %s\n", cam_topic.c_str());
+    }
+  }
+  // OASIS: segmentation masks for the feature event log
+  if (_app->get_params().record_feature_events) {
+    for (int i = 0; i < _app->get_params().state_options.num_cameras; i++) {
+      std::string seg_topic;
+      _node->declare_parameter<std::string>("topic_segmentation" + std::to_string(i), "/cam" + std::to_string(i) + "/segmentation");
+      _node->get_parameter("topic_segmentation" + std::to_string(i), seg_topic);
+      auto sub = _node->create_subscription<sensor_msgs::msg::Image>(
+          seg_topic, rclcpp::QoS(rclcpp::KeepLast(50)).reliable(),
+          [this, i](const sensor_msgs::msg::Image::SharedPtr msg) { callback_segmentation(msg, i); });
+      subs_seg.push_back(sub);
+      PRINT_INFO("subscribing to segmentation: %s\n", seg_topic.c_str());
     }
   }
 }
@@ -474,8 +489,12 @@ void ROS2Visualizer::callback_inertial(const sensor_msgs::msg::Imu::SharedPtr ms
       // We are able to process if we have at least one IMU measurement greater than the camera time
       double timestamp_imu_inC = message.timestamp - _app->get_state()->_calib_dt_CAMtoIMU->value()(0);
       while (!camera_queue.empty() && camera_queue.at(0).timestamp < timestamp_imu_inC) {
+        // OASIS: masks travel on their own topic and can arrive after the image; wait for them (logging only)
+        if (!labels_ready(camera_queue.at(0), timestamp_imu_inC))
+          break;
         auto rT0_1 = boost::posix_time::microsec_clock::local_time();
         double update_dt = 100.0 * (timestamp_imu_inC - camera_queue.at(0).timestamp);
+        attach_labels(camera_queue.at(0));
         _app->feed_measurement_camera(camera_queue.at(0));
         visualize();
         camera_queue.pop_front();
@@ -1009,4 +1028,55 @@ void ROS2Visualizer::publish_loopclosure_information() {
     sensor_msgs::msg::Image::SharedPtr exl_msg2 = cv_bridge::CvImage(header, "bgr8", depthmap_viz).toImageMsg();
     it_pub_loop_img_depth_color.publish(exl_msg2);
   }
+}
+
+void ROS2Visualizer::callback_segmentation(const sensor_msgs::msg::Image::SharedPtr msg, int cam_id) {
+  cv_bridge::CvImageConstPtr cv_ptr;
+  try {
+    cv_ptr = cv_bridge::toCvShare(msg, sensor_msgs::image_encodings::MONO8);
+  } catch (cv_bridge::Exception &e) {
+    PRINT_ERROR("cv_bridge exception (segmentation): %s\n", e.what());
+    return;
+  }
+  double t = msg->header.stamp.sec + msg->header.stamp.nanosec * 1e-9;
+  std::lock_guard<std::mutex> lck(seg_cache_mtx);
+  auto &cache = seg_cache[cam_id];
+  cache[t] = cv_ptr->image.clone();
+  while (!cache.empty() && cache.begin()->first < t - 5.0)
+    cache.erase(cache.begin());
+}
+
+void ROS2Visualizer::attach_labels(const ov_core::CameraData &message) {
+  auto &fevents = ov_core::FeatureEvents::get();
+  if (!fevents.enabled())
+    return;
+  std::lock_guard<std::mutex> lck(seg_cache_mtx);
+  for (size_t i = 0; i < message.sensor_ids.size(); i++) {
+    int cam = message.sensor_ids.at(i);
+    cv::Mat labels; // empty = no mask for this frame
+    auto it = seg_cache.find(cam);
+    if (it != seg_cache.end()) {
+      auto m = it->second.lower_bound(message.timestamp - 1e-4);
+      if (m != it->second.end() && std::abs(m->first - message.timestamp) < 1e-4)
+        labels = m->second;
+    }
+    if (!labels.empty() && (labels.rows != message.images.at(i).rows || labels.cols != message.images.at(i).cols))
+      cv::resize(labels, labels, message.images.at(i).size(), 0, 0, cv::INTER_NEAREST);
+    fevents.set_labels(cam, message.timestamp, labels);
+  }
+}
+
+bool ROS2Visualizer::labels_ready(const ov_core::CameraData &message, double t_imu) {
+  if (!ov_core::FeatureEvents::get().enabled() || t_imu - message.timestamp > 0.2)
+    return true;
+  std::lock_guard<std::mutex> lck(seg_cache_mtx);
+  for (int cam : message.sensor_ids) {
+    auto it = seg_cache.find(cam);
+    if (it == seg_cache.end())
+      return false;
+    auto m = it->second.lower_bound(message.timestamp - 1e-4);
+    if (m == it->second.end() || std::abs(m->first - message.timestamp) >= 1e-4)
+      return false;
+  }
+  return true;
 }

@@ -30,6 +30,7 @@
 #include "types/Landmark.h"
 #include "types/LandmarkRepresentation.h"
 #include "utils/colors.h"
+#include "utils/FeatureEvents.h"
 #include "utils/print.h"
 #include "utils/quat_ops.h"
 
@@ -39,6 +40,17 @@
 using namespace ov_core;
 using namespace ov_type;
 using namespace ov_msckf;
+
+namespace {
+/// OASIS: camera of a feature track for the event log (binocular tracks live in one camera)
+int first_cam(const ov_core::Feature &f) {
+  int cam = -1;
+  for (const auto &p : f.timestamps)
+    if (!p.second.empty() && (cam < 0 || (int)p.first < cam))
+      cam = (int)p.first;
+  return cam;
+}
+} // namespace
 
 UpdaterSLAM::UpdaterSLAM(UpdaterOptions &options_slam, UpdaterOptions &options_aruco, ov_core::FeatureInitializerOptions &feat_init_options)
     : _options_slam(options_slam), _options_aruco(options_aruco) {
@@ -89,6 +101,7 @@ void UpdaterSLAM::delayed_init(std::shared_ptr<State> state, std::vector<std::sh
 
     // Remove if we don't have enough
     if (ct_meas < 2) {
+      FeatureEvents::get().event(state->_timestamp, (*it0)->featid, first_cam(**it0), "slam_init", "too_few_meas");
       (*it0)->to_delete = true;
       it0 = feature_vec.erase(it0);
     } else {
@@ -123,11 +136,13 @@ void UpdaterSLAM::delayed_init(std::shared_ptr<State> state, std::vector<std::sh
 
     // Triangulate the feature and remove if it fails
     bool success_tri = true;
+    FeatureEvents::get().set_fail_reason("unknown");
     if (initializer_feat->config().triangulate_1d) {
       success_tri = initializer_feat->single_triangulation_1d(*it1, clones_cam);
     } else {
       success_tri = initializer_feat->single_triangulation(*it1, clones_cam);
     }
+    std::string tri_reason = FeatureEvents::get().fail_reason(); // OASIS: why triangulation failed
 
     // Gauss-newton refine the feature
     bool success_refine = true;
@@ -137,6 +152,8 @@ void UpdaterSLAM::delayed_init(std::shared_ptr<State> state, std::vector<std::sh
 
     // Remove the feature if not a success
     if (!success_tri || !success_refine) {
+      FeatureEvents::get().event(state->_timestamp, (*it1)->featid, first_cam(**it1), "slam_init",
+                                 !success_tri ? tri_reason : FeatureEvents::get().fail_reason());
       (*it1)->to_delete = true;
       it1 = feature_vec.erase(it1);
       continue;
@@ -230,7 +247,11 @@ void UpdaterSLAM::delayed_init(std::shared_ptr<State> state, std::vector<std::sh
     // Try to initialize, delete new pointer if we failed
     double chi2_multipler =
         ((int)feat.featid < state->_options.max_aruco_features) ? _options_aruco.chi2_multipler : _options_slam.chi2_multipler;
-    if (StateHelper::initialize(state, landmark, Hx_order, H_x, H_f, R, res, chi2_multipler)) {
+    FeatureEvents::get().set_last_chi2(NAN, NAN, NAN);
+    bool init_ok = StateHelper::initialize(state, landmark, Hx_order, H_x, H_f, R, res, chi2_multipler);
+    FeatureEvents::get().event(state->_timestamp, (*it2)->featid, first_cam(**it2), "slam_init", init_ok ? "accept" : "chi2", NAN, NAN,
+                               FeatureEvents::get().last_chi2());
+    if (init_ok) {
       state->_features_SLAM.insert({(*it2)->featid, landmark});
       (*it2)->to_delete = true;
       it2++;
@@ -287,6 +308,7 @@ void UpdaterSLAM::update(std::shared_ptr<State> state, std::vector<std::shared_p
 
     // Remove if we don't have enough
     if (ct_meas < 1) {
+      FeatureEvents::get().event(state->_timestamp, (*it0)->featid, first_cam(**it0), "slam_update", "too_few_meas");
       (*it0)->to_delete = true;
       it0 = feature_vec.erase(it0);
     } else if (ct_meas < required_meas) {
@@ -316,6 +338,7 @@ void UpdaterSLAM::update(std::shared_ptr<State> state, std::vector<std::shared_p
   std::vector<std::shared_ptr<Type>> Hx_order_big;
   size_t ct_jacob = 0;
   size_t ct_meas = 0;
+  std::vector<UpdaterHelper::FeatRows> feat_rows; // OASIS: rows of each accepted landmark
 
   // 4. Compute linear system for each feature, nullspace project, and reject
   auto it2 = feature_vec.begin();
@@ -407,7 +430,13 @@ void UpdaterSLAM::update(std::shared_ptr<State> state, std::vector<std::shared_p
     // Check if we should delete or not
     double chi2_multipler =
         ((int)feat.featid < state->_options.max_aruco_features) ? _options_aruco.chi2_multipler : _options_slam.chi2_multipler;
+    FeatureEvents::Values gate;
+    gate.chi2 = chi2;
+    gate.chi2_thr = chi2_multipler * chi2_check;
+    gate.dof = (double)res.rows();
+    gate.value = (double)landmark->update_fail_count;
     if (chi2 > chi2_multipler * chi2_check) {
+      FeatureEvents::get().event(state->_timestamp, (*it2)->featid, first_cam(**it2), "slam_update", "chi2", NAN, NAN, gate);
       if ((int)feat.featid < state->_options.max_aruco_features) {
         PRINT_WARNING(YELLOW "[SLAM-UP]: rejecting aruco tag %d for chi2 thresh (%.3f > %.3f)\n" RESET, (int)feat.featid, chi2,
                       chi2_multipler * chi2_check);
@@ -441,6 +470,7 @@ void UpdaterSLAM::update(std::shared_ptr<State> state, std::vector<std::shared_p
     }
 
     // Our isotropic measurement noise
+    feat_rows.push_back({(*it2)->featid, first_cam(**it2), ct_meas, (size_t)res.rows(), sigma_pix_sq, gate});
     R_big.block(ct_meas, ct_meas, res.rows(), res.rows()) *= sigma_pix_sq;
 
     // Append our residual and move forward
@@ -467,7 +497,9 @@ void UpdaterSLAM::update(std::shared_ptr<State> state, std::vector<std::shared_p
   R_big.conservativeResize(ct_meas, ct_meas);
 
   // 5. With all good SLAM features update the state
+  UpdaterHelper::PoseSnapshot pose_before = UpdaterHelper::snapshot(state);
   StateHelper::EKFUpdate(state, Hx_order_big, Hx_big, res_big, R_big);
+  UpdaterHelper::log_feature_contributions(state, Hx_order_big, Hx_big, res_big, feat_rows, "slam_update", pose_before);
   rT3 = boost::posix_time::microsec_clock::local_time();
 
   // Debug print timing information

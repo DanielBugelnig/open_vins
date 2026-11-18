@@ -30,6 +30,7 @@
 #include "track/TrackSIM.h"
 #include "types/Landmark.h"
 #include "types/LandmarkRepresentation.h"
+#include "utils/FeatureEvents.h"
 #include "utils/opencv_lambda_body.h"
 #include "utils/print.h"
 #include "utils/sensor_data.h"
@@ -100,6 +101,11 @@ VioManager::VioManager(VioManagerOptions &params_) : thread_init_running(false),
   //===================================================================================
   //===================================================================================
   //===================================================================================
+
+  // OASIS: feature life-cycle log
+  if (params.record_feature_events) {
+    ov_core::FeatureEvents::get().open(params.feature_events_dir);
+  }
 
   // If we are recording statistics, then open our file
   if (params.record_timing_information) {
@@ -473,6 +479,10 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
       landmark.second->should_marg = true;
     if (landmark.second->update_fail_count > 1)
       landmark.second->should_marg = true;
+    // OASIS: why the landmark leaves the state (marginalize_slam below removes it)
+    if (landmark.second->should_marg && (int)landmark.first > 4 * state->_options.max_aruco_features)
+      ov_core::FeatureEvents::get().event(state->_timestamp, landmark.first, landmark.second->_unique_camera_id, "slam_marg",
+                                          landmark.second->update_fail_count > 1 ? "fail_count" : "lost_track");
   }
 
   // Lets marginalize out all old SLAM features here
@@ -499,6 +509,19 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
   featsup_MSCKF.insert(featsup_MSCKF.end(), feats_marg.begin(), feats_marg.end());
   featsup_MSCKF.insert(featsup_MSCKF.end(), feats_maxtracks.begin(), feats_maxtracks.end());
 
+  // OASIS: which candidate lists the features ended up in
+  auto &fevents = ov_core::FeatureEvents::get();
+  if (fevents.enabled()) {
+    for (const auto &f : feats_lost)
+      fevents.event(state->_timestamp, f->featid, -1, "sched", "lost");
+    for (const auto &f : feats_marg)
+      fevents.event(state->_timestamp, f->featid, -1, "sched", "marg");
+    for (const auto &f : feats_maxtracks)
+      fevents.event(state->_timestamp, f->featid, -1, "sched", "maxtrack");
+    for (const auto &f : feats_slam_DELAYED)
+      fevents.event(state->_timestamp, f->featid, -1, "sched", "slam_candidate");
+  }
+
   //===================================================================================
   // Now that we have a list of features, lets do the EKF update for MSCKF and SLAM!
   //===================================================================================
@@ -520,6 +543,10 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
   // Pass them to our MSCKF updater
   // NOTE: if we have more then the max, we select the "best" ones (i.e. max tracks) for this update
   // NOTE: this should only really be used if you want to track a lot of features, or have limited computational resources
+  if ((int)featsup_MSCKF.size() > state->_options.max_msckf_in_update && fevents.enabled()) {
+    for (auto it = featsup_MSCKF.begin(); it != featsup_MSCKF.end() - state->_options.max_msckf_in_update; it++)
+      fevents.event(state->_timestamp, (*it)->featid, -1, "sched", "cap_dropped");
+  }
   if ((int)featsup_MSCKF.size() > state->_options.max_msckf_in_update)
     featsup_MSCKF.erase(featsup_MSCKF.begin(), featsup_MSCKF.end() - state->_options.max_msckf_in_update);
   updaterMSCKF->update(state, featsup_MSCKF);

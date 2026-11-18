@@ -23,6 +23,7 @@
 
 #include "core/VioManager.h"
 #include "core/VioManagerOptions.h"
+#include "utils/FeatureEvents.h"
 #include "utils/dataset_reader.h"
 
 #if ROS_AVAILABLE == 1
@@ -114,6 +115,7 @@ int main(int argc, char **argv) {
 
   // Final visualization
   viz->visualize_final();
+  ov_core::FeatureEvents::get().close(); // OASIS: writes feature_summary.csv
 #if ROS_AVAILABLE == 1
   ros::shutdown();
 #elif ROS_AVAILABLE == 2

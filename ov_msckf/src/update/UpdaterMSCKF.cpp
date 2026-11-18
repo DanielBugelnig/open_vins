@@ -29,6 +29,7 @@
 #include "state/StateHelper.h"
 #include "types/LandmarkRepresentation.h"
 #include "utils/colors.h"
+#include "utils/FeatureEvents.h"
 #include "utils/print.h"
 #include "utils/quat_ops.h"
 
@@ -38,6 +39,17 @@
 using namespace ov_core;
 using namespace ov_type;
 using namespace ov_msckf;
+
+namespace {
+/// OASIS: camera of a feature track for the event log (binocular tracks live in one camera)
+int first_cam(const ov_core::Feature &f) {
+  int cam = -1;
+  for (const auto &p : f.timestamps)
+    if (!p.second.empty() && (cam < 0 || (int)p.first < cam))
+      cam = (int)p.first;
+  return cam;
+}
+} // namespace
 
 UpdaterMSCKF::UpdaterMSCKF(UpdaterOptions &options, ov_core::FeatureInitializerOptions &feat_init_options) : _options(options) {
 
@@ -86,6 +98,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
 
     // Remove if we don't have enough
     if (ct_meas < 2) {
+      FeatureEvents::get().event(state->_timestamp, (*it0)->featid, first_cam(**it0), "msckf", "too_few_meas");
       (*it0)->to_delete = true;
       it0 = feature_vec.erase(it0);
     } else {
@@ -120,11 +133,13 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
 
     // Triangulate the feature and remove if it fails
     bool success_tri = true;
+    FeatureEvents::get().set_fail_reason("unknown");
     if (initializer_feat->config().triangulate_1d) {
       success_tri = initializer_feat->single_triangulation_1d(*it1, clones_cam);
     } else {
       success_tri = initializer_feat->single_triangulation(*it1, clones_cam);
     }
+    std::string tri_reason = FeatureEvents::get().fail_reason(); // OASIS: why triangulation failed
 
     // Gauss-newton refine the feature
     bool success_refine = true;
@@ -134,6 +149,8 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
 
     // Remove the feature if not a success
     if (!success_tri || !success_refine) {
+      FeatureEvents::get().event(state->_timestamp, (*it1)->featid, first_cam(**it1), "msckf",
+                                 !success_tri ? tri_reason : FeatureEvents::get().fail_reason());
       (*it1)->to_delete = true;
       it1 = feature_vec.erase(it1);
       continue;
@@ -164,6 +181,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
   std::vector<std::shared_ptr<Type>> Hx_order_big;
   size_t ct_jacob = 0;
   size_t ct_meas = 0;
+  std::vector<UpdaterHelper::FeatRows> feat_rows; // OASIS: rows of each accepted feature
 
   // 4. Compute linear system for each feature, nullspace project, and reject
   auto it2 = feature_vec.begin();
@@ -222,7 +240,12 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
     }
 
     // Check if we should delete or not
+    FeatureEvents::Values gate;
+    gate.chi2 = chi2;
+    gate.chi2_thr = _options.chi2_multipler * chi2_check;
+    gate.dof = (double)res.rows();
     if (chi2 > _options.chi2_multipler * chi2_check) {
+      FeatureEvents::get().event(state->_timestamp, (*it2)->featid, first_cam(**it2), "msckf", "chi2", NAN, NAN, gate);
       (*it2)->to_delete = true;
       it2 = feature_vec.erase(it2);
       // PRINT_DEBUG("featid = %d\n", feat.featid);
@@ -250,6 +273,7 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
     }
 
     // Append our residual and move forward
+    feat_rows.push_back({(*it2)->featid, first_cam(**it2), ct_meas, (size_t)res.rows(), _options.sigma_pix_sq, gate});
     res_big.block(ct_meas, 0, res.rows(), 1) = res;
     ct_meas += res.rows();
     it2++;
@@ -271,6 +295,15 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
   res_big.conservativeResize(ct_meas, 1);
   Hx_big.conservativeResize(ct_meas, ct_jacob);
 
+  // OASIS: keep the uncompressed stack for the per-feature contributions
+  const bool log_contrib = FeatureEvents::get().enabled();
+  Eigen::MatrixXd Hx_full;
+  Eigen::VectorXd res_full;
+  if (log_contrib) {
+    Hx_full = Hx_big;
+    res_full = res_big;
+  }
+
   // 5. Perform measurement compression
   UpdaterHelper::measurement_compress_inplace(Hx_big, res_big);
   if (Hx_big.rows() < 1) {
@@ -282,7 +315,10 @@ void UpdaterMSCKF::update(std::shared_ptr<State> state, std::vector<std::shared_
   Eigen::MatrixXd R_big = _options.sigma_pix_sq * Eigen::MatrixXd::Identity(res_big.rows(), res_big.rows());
 
   // 6. With all good features update the state
+  UpdaterHelper::PoseSnapshot pose_before = UpdaterHelper::snapshot(state);
   StateHelper::EKFUpdate(state, Hx_order_big, Hx_big, res_big, R_big);
+  if (log_contrib)
+    UpdaterHelper::log_feature_contributions(state, Hx_order_big, Hx_full, res_full, feat_rows, "msckf", pose_before);
   rT5 = boost::posix_time::microsec_clock::local_time();
 
   // Debug print timing information

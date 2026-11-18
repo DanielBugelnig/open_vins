@@ -25,6 +25,7 @@
 
 #include "types/Landmark.h"
 #include "utils/colors.h"
+#include "utils/FeatureEvents.h"
 #include "utils/print.h"
 
 #include <boost/math/distributions/chi_squared.hpp>
@@ -465,6 +466,7 @@ bool StateHelper::initialize(std::shared_ptr<State> state, std::shared_ptr<Type>
   // Get what our threshold should be
   boost::math::chi_squared chi_squared_dist(res.rows());
   double chi2_check = boost::math::quantile(chi_squared_dist, 0.95);
+  ov_core::FeatureEvents::get().set_last_chi2(chi2, chi_2_mult * chi2_check, (double)res.rows()); // OASIS: SLAM init gate
   if (chi2 > chi_2_mult * chi2_check) {
     return false;
   }
