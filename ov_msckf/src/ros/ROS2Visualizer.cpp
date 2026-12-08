@@ -222,8 +222,16 @@ void ROS2Visualizer::setup_subscribers(std::shared_ptr<ov_core::YamlParser> pars
   // OASIS: segmentation masks for the feature event log
   if (_app->get_params().record_feature_events) {
     for (int i = 0; i < _app->get_params().state_options.num_cameras; i++) {
+      // default: the camera's own image topic (kalibr chain rostopic) with image_raw -> segmentation, so a
+      // one-camera config of a rig's cam1 (cam1 as cam0, make_cam_config.py) reads /cam1/segmentation
+      std::string cam_topic = "/cam" + std::to_string(i) + "/image_raw";
+      parser->parse_external("relative_config_imucam", "cam" + std::to_string(i), "rostopic", cam_topic);
+      std::string seg_default = "/cam" + std::to_string(i) + "/segmentation";
+      size_t slash = cam_topic.find_last_of('/');
+      if (slash != std::string::npos)
+        seg_default = cam_topic.substr(0, slash) + "/segmentation";
       std::string seg_topic;
-      _node->declare_parameter<std::string>("topic_segmentation" + std::to_string(i), "/cam" + std::to_string(i) + "/segmentation");
+      _node->declare_parameter<std::string>("topic_segmentation" + std::to_string(i), seg_default);
       _node->get_parameter("topic_segmentation" + std::to_string(i), seg_topic);
       auto sub = _node->create_subscription<sensor_msgs::msg::Image>(
           seg_topic, rclcpp::QoS(rclcpp::KeepLast(50)).reliable(),
