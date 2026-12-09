@@ -170,6 +170,11 @@ VioManager::VioManager(VioManagerOptions &params_) : thread_init_running(false),
     ropt.sigma_m = params.rail_sigma_m_deg * M_PI / 180.0;
     ropt.chi2_multiplier = params.rail_chi2_multiplier;
     ropt.cam_id = params.rail_cam_id;
+    ropt.reinit_after = params.rail_reinit_after;
+    ropt.init_min_points = params.rail_init_min_points;
+    ropt.init_check = params.rail_init_check;
+    ropt.fix_after = params.rail_fix_after;
+    ropt.fix_min_accepted = params.rail_fix_min_accepted;
     if (state->_options.do_calib_camera_pose)
       PRINT_WARNING(YELLOW "[RAIL]: camera extrinsics are calibrated online, but the rail Jacobians treat them as fixed\n" RESET);
     updaterRail = std::make_shared<UpdaterRail>(ropt);

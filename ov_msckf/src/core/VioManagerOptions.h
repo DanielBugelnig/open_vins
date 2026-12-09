@@ -124,6 +124,25 @@ struct VioManagerOptions {
   /// OASIS: camera whose images the rail rows belong to
   int rail_cam_id = 0;
 
+
+
+  /// OASIS: rail rejection streak [s] after which the rail direction phi is initialised again (0: off)
+  double rail_reinit_after = 0.0;
+
+
+  /// OASIS: initialise phi only on images whose pipes all have this many edge points (column N), 0: off
+  int rail_init_min_points = 0;
+
+  /// OASIS: chi2 test of the rail initialisation (false: the initialisation is always applied)
+  bool rail_init_check = true;
+
+  /// OASIS: fix the rail direction phi this long [s] after its initialisation (0: phi stays a state)
+  double rail_fix_after = 0.0;
+
+  /// OASIS: and only after this many accepted rail images since the initialisation
+  int rail_fix_min_accepted = 15;
+
+
   /**
    * @brief This function will load print out all estimator settings loaded.
    * This allows for visual checking that everything was loaded properly from ROS/CMD parsers.
@@ -151,6 +170,11 @@ struct VioManagerOptions {
       parser->parse_config("rail_sigma_m_deg", rail_sigma_m_deg, false);
       parser->parse_config("rail_chi2_multiplier", rail_chi2_multiplier, false);
       parser->parse_config("rail_cam_id", rail_cam_id, false);
+      parser->parse_config("rail_reinit_after", rail_reinit_after, false);
+      parser->parse_config("rail_init_min_points", rail_init_min_points, false);
+      parser->parse_config("rail_init_check", rail_init_check, false);
+      parser->parse_config("rail_fix_after", rail_fix_after, false);
+      parser->parse_config("rail_fix_min_accepted", rail_fix_min_accepted, false);
     }
     PRINT_DEBUG("  - dt_slam_delay: %.1f\n", dt_slam_delay);
     PRINT_DEBUG("  - zero_velocity_update: %d\n", try_zupt);
