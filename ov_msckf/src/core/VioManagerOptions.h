@@ -106,6 +106,24 @@ struct VioManagerOptions {
   /// OASIS: directory of feature_events.csv, feature_summary.csv, label_frames.csv
   std::string feature_events_dir = "/tmp/ov_feature_events";
 
+  /// OASIS: rail updates (heating pipes, update/UpdaterRail.h): off or A (rail direction)
+  std::string rail_mode = "off";
+
+  /// OASIS: rail measurement CSV (scripts/rail_tracking/rail_measurements.py), usually a launch argument
+  std::string rail_meas_file = "";
+
+  /// OASIS: per-row log of the rail updates (empty: none), usually a launch argument
+  std::string rail_log_file = "";
+
+  /// OASIS: model / calibration error added to every rail row [deg]
+  double rail_sigma_m_deg = 0.02;
+
+  /// OASIS: multiplier on the 95 % chi2 threshold of the rail rows
+  double rail_chi2_multiplier = 1.0;
+
+  /// OASIS: camera whose images the rail rows belong to
+  int rail_cam_id = 0;
+
   /**
    * @brief This function will load print out all estimator settings loaded.
    * This allows for visual checking that everything was loaded properly from ROS/CMD parsers.
@@ -127,6 +145,12 @@ struct VioManagerOptions {
       parser->parse_config("record_timing_filepath", record_timing_filepath);
       parser->parse_config("record_feature_events", record_feature_events, false);
       parser->parse_config("feature_events_dir", feature_events_dir, false);
+      parser->parse_config("rail_mode", rail_mode, false);
+      parser->parse_config("rail_meas_file", rail_meas_file, false);
+      parser->parse_config("rail_log_file", rail_log_file, false);
+      parser->parse_config("rail_sigma_m_deg", rail_sigma_m_deg, false);
+      parser->parse_config("rail_chi2_multiplier", rail_chi2_multiplier, false);
+      parser->parse_config("rail_cam_id", rail_cam_id, false);
     }
     PRINT_DEBUG("  - dt_slam_delay: %.1f\n", dt_slam_delay);
     PRINT_DEBUG("  - zero_velocity_update: %d\n", try_zupt);
@@ -137,6 +161,8 @@ struct VioManagerOptions {
     PRINT_DEBUG("  - record timing?: %d\n", (int)record_timing_information);
     PRINT_DEBUG("  - record timing filepath: %s\n", record_timing_filepath.c_str());
     PRINT_DEBUG("  - record feature events?: %d (%s)\n", (int)record_feature_events, feature_events_dir.c_str());
+    PRINT_DEBUG("  - rail mode: %s (cam%d, sigma_m %.3f deg, chi2 x%.1f, %s)\n", rail_mode.c_str(), rail_cam_id, rail_sigma_m_deg,
+                rail_chi2_multiplier, rail_meas_file.c_str());
   }
 
   // NOISE / CHI2 ============================

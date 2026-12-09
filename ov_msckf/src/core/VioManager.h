@@ -49,6 +49,7 @@ class State;
 class StateHelper;
 class UpdaterMSCKF;
 class UpdaterSLAM;
+class UpdaterRail;
 class UpdaterZeroVelocity;
 class Propagator;
 
@@ -205,6 +206,9 @@ protected:
 
   /// Our zero velocity tracker
   std::shared_ptr<UpdaterZeroVelocity> updaterZUPT;
+
+  /// OASIS: rail updater (heating pipes), null unless rail_mode is set
+  std::shared_ptr<UpdaterRail> updaterRail;
 
   /// This is the queue of measurement times that have come in since we starting doing initialization
   /// After we initialize, we will want to prop & update to the latest timestamp quickly

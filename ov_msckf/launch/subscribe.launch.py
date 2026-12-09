@@ -66,6 +66,16 @@ launch_args = [
         description="where record_feature_events writes feature_events.csv, feature_summary.csv, label_frames.csv",
     ),
     DeclareLaunchArgument(
+        name="rail_meas_file",
+        default_value="",
+        description="OASIS: rail measurement CSV (scripts/rail_tracking/rail_measurements.py); used when the config sets rail_mode",
+    ),
+    DeclareLaunchArgument(
+        name="rail_log_file",
+        default_value="",
+        description="OASIS: per-row log of the rail updates (empty: none)",
+    ),
+    DeclareLaunchArgument(
         name="save_total_state",
         default_value="false",
         description="record the total state with calibration and features to a txt file",
@@ -154,6 +164,8 @@ def launch_setup(context):
             {"record_timing_filepath": LaunchConfiguration("record_timing_filepath")},
             {"record_feature_events": LaunchConfiguration("record_feature_events")},
             {"feature_events_dir": LaunchConfiguration("feature_events_dir")},
+            {"rail_meas_file": LaunchConfiguration("rail_meas_file")},
+            {"rail_log_file": LaunchConfiguration("rail_log_file")},
             {"save_total_state": LaunchConfiguration("save_total_state")},
             {"filepath_est": LaunchConfiguration("filepath_est")},
             {"filepath_std": LaunchConfiguration("filepath_std")},

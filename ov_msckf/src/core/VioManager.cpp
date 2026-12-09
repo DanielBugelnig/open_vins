@@ -42,6 +42,7 @@
 #include "state/StateHelper.h"
 #include "update/UpdaterMSCKF.h"
 #include "update/UpdaterSLAM.h"
+#include "update/UpdaterRail.h"
 #include "update/UpdaterZeroVelocity.h"
 
 using namespace ov_core;
@@ -160,6 +161,21 @@ VioManager::VioManager(VioManagerOptions &params_) : thread_init_running(false),
   // Make the updater!
   updaterMSCKF = std::make_shared<UpdaterMSCKF>(params.msckf_options, params.featinit_options);
   updaterSLAM = std::make_shared<UpdaterSLAM>(params.slam_options, params.aruco_options, params.featinit_options);
+
+  // OASIS: rail updates from a measurement file (heating pipes, Model A)
+  if (params.rail_mode == "A") {
+    UpdaterRail::Options ropt;
+    ropt.meas_file = params.rail_meas_file;
+    ropt.log_file = params.rail_log_file;
+    ropt.sigma_m = params.rail_sigma_m_deg * M_PI / 180.0;
+    ropt.chi2_multiplier = params.rail_chi2_multiplier;
+    ropt.cam_id = params.rail_cam_id;
+    if (state->_options.do_calib_camera_pose)
+      PRINT_WARNING(YELLOW "[RAIL]: camera extrinsics are calibrated online, but the rail Jacobians treat them as fixed\n" RESET);
+    updaterRail = std::make_shared<UpdaterRail>(ropt);
+  } else if (params.rail_mode != "off") {
+    PRINT_ERROR(RED "[RAIL]: unknown rail_mode '%s' (off, A), rail updates are off\n" RESET, params.rail_mode.c_str());
+  }
 
   // If we are using zero velocity updates, then create the updater
   if (params.try_zupt) {
@@ -572,6 +588,11 @@ void VioManager::do_feature_propagate_update(const ov_core::CameraData &message)
   feats_slam_UPDATE = feats_slam_UPDATE_TEMP;
   rT5 = boost::posix_time::microsec_clock::local_time();
   updaterSLAM->delayed_init(state, feats_slam_DELAYED);
+
+  // OASIS: rail update on the newest clone (rows of this image's stamp)
+  if (updaterRail != nullptr && updaterRail->update(state, message.timestamp)) {
+    propagator->invalidate_cache();
+  }
   rT6 = boost::posix_time::microsec_clock::local_time();
 
   //===================================================================================
