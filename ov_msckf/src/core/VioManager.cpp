@@ -162,8 +162,8 @@ VioManager::VioManager(VioManagerOptions &params_) : thread_init_running(false),
   updaterMSCKF = std::make_shared<UpdaterMSCKF>(params.msckf_options, params.featinit_options);
   updaterSLAM = std::make_shared<UpdaterSLAM>(params.slam_options, params.aruco_options, params.featinit_options);
 
-  // OASIS: rail updates from a measurement file (heating pipes, Model A)
-  if (params.rail_mode == "A") {
+  // OASIS: rail updates from a measurement file (heating pipes, Model A or B)
+  if (params.rail_mode == "A" || params.rail_mode == "B") {
     UpdaterRail::Options ropt;
     ropt.meas_file = params.rail_meas_file;
     ropt.log_file = params.rail_log_file;
@@ -175,11 +175,23 @@ VioManager::VioManager(VioManagerOptions &params_) : thread_init_running(false),
     ropt.init_check = params.rail_init_check;
     ropt.fix_after = params.rail_fix_after;
     ropt.fix_min_accepted = params.rail_fix_min_accepted;
+    ropt.init_direct = params.rail_init_direct;
+    ropt.init_frames = params.rail_init_frames;
+    ropt.model_b = params.rail_mode == "B";
+    ropt.pipe_spacing = params.rail_pipe_spacing;
+    ropt.chi2_gate = params.rail_chi2_gate;
+    ropt.min_points = params.rail_min_points;
+    ropt.pos_sigma = params.rail_pos_sigma;
+    ropt.pos_min_dist = params.rail_pos_min_dist;
+    if (ropt.model_b && !ropt.init_direct) {
+      PRINT_WARNING(YELLOW "[RAIL]: model B needs the direct initialisation, rail_init_direct set to true\n" RESET);
+      ropt.init_direct = true;
+    }
     if (state->_options.do_calib_camera_pose)
       PRINT_WARNING(YELLOW "[RAIL]: camera extrinsics are calibrated online, but the rail Jacobians treat them as fixed\n" RESET);
     updaterRail = std::make_shared<UpdaterRail>(ropt);
   } else if (params.rail_mode != "off") {
-    PRINT_ERROR(RED "[RAIL]: unknown rail_mode '%s' (off, A), rail updates are off\n" RESET, params.rail_mode.c_str());
+    PRINT_ERROR(RED "[RAIL]: unknown rail_mode '%s' (off, A, B), rail updates are off\n" RESET, params.rail_mode.c_str());
   }
 
   // If we are using zero velocity updates, then create the updater

@@ -106,7 +106,7 @@ struct VioManagerOptions {
   /// OASIS: directory of feature_events.csv, feature_summary.csv, label_frames.csv
   std::string feature_events_dir = "/tmp/ov_feature_events";
 
-  /// OASIS: rail updates (heating pipes, update/UpdaterRail.h): off or A (rail direction)
+  /// OASIS: rail updates (heating pipes, update/UpdaterRail.h): off, A (rail direction) or B (rail pair: direction and position)
   std::string rail_mode = "off";
 
   /// OASIS: rail measurement CSV (scripts/rail_tracking/rail_measurements.py), usually a launch argument
@@ -142,6 +142,27 @@ struct VioManagerOptions {
   /// OASIS: and only after this many accepted rail images since the initialisation
   int rail_fix_min_accepted = 15;
 
+  /// OASIS: rail direction (and Model B position) as constants from the first images, never a state
+  bool rail_init_direct = false;
+
+  /// OASIS: images averaged for the direct initialisation (phi, and c, z of Model B)
+  int rail_init_frames = 10;
+
+  /// OASIS: distance between the two pipe axes of a pair [m] (Model B)
+  double rail_pipe_spacing = 0.55;
+
+  /// OASIS: chi2 test of the rail images (false: every image is used, chi2 only logged)
+  bool rail_chi2_gate = true;
+
+  /// OASIS: rail rows with fewer edge points (column N) are not used
+  int rail_min_points = 0;
+
+  /// OASIS: Model B, deviation of the real rails from the constant c, z in R of the point rows [m]
+  double rail_pos_sigma = 0.0;
+
+  /// OASIS: Model B, camera travel between point-row updates [m] (0: every image)
+  double rail_pos_min_dist = 0.0;
+
 
   /**
    * @brief This function will load print out all estimator settings loaded.
@@ -175,6 +196,13 @@ struct VioManagerOptions {
       parser->parse_config("rail_init_check", rail_init_check, false);
       parser->parse_config("rail_fix_after", rail_fix_after, false);
       parser->parse_config("rail_fix_min_accepted", rail_fix_min_accepted, false);
+      parser->parse_config("rail_init_direct", rail_init_direct, false);
+      parser->parse_config("rail_init_frames", rail_init_frames, false);
+      parser->parse_config("rail_pipe_spacing", rail_pipe_spacing, false);
+      parser->parse_config("rail_chi2_gate", rail_chi2_gate, false);
+      parser->parse_config("rail_min_points", rail_min_points, false);
+      parser->parse_config("rail_pos_sigma", rail_pos_sigma, false);
+      parser->parse_config("rail_pos_min_dist", rail_pos_min_dist, false);
     }
     PRINT_DEBUG("  - dt_slam_delay: %.1f\n", dt_slam_delay);
     PRINT_DEBUG("  - zero_velocity_update: %d\n", try_zupt);

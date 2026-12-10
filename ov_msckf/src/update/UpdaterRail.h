@@ -59,6 +59,36 @@ class State;
  * constant of the model, H has no phi column, and every rail correction goes into the attitude: the rails observe
  * the absolute heading, also across (parallel) rows; a re-init after a rejection streak starts phi as a state again.
  *
+ * Direct initialisation (init_direct, no state). phi is the mean of the pipe directions n x up_C of the first
+ * init_frames images that pass the initialisation checks (two pipes that agree, init_min_points), computed with the
+ * current attitude, and is a constant from then on: never a state, so no conditioning, marginalisation or gauge
+ * question. Its error only shifts the (unobservable) heading reference. The image that completes it is updated
+ * at once, without the chi2 test if init_check is false, which corrects the tilt across the rail.
+ *
+ * Model B (model_b, needs init_direct): the plane of a pipe also contains its axis, a line at the lateral offset
+ * c_k and the height z of the pair in the VIO world: q = c_k p(phi) + z e_z + t d(phi), p = e_z x d. Each pipe gives a
+ * second row, the angle of the axis point closest to the camera out of the plane,
+ *
+ *     r = -n^T u,  u = q_C / |q_C|,  q_C = R_ItoC R_GtoI (q - p_IinG) + p_IinC,
+ *     H_theta = n^T R_ItoC [R_GtoI (q - p_IinG)]_x / |q_C|,   H_p = -n^T R_ItoC R_GtoI / |q_C|,
+ *
+ * noise u^T Cov(n) u + sigma_m^2, correlated with the direction row of the pipe by d_C^T Cov(n) u. It observes the
+ * height and the lateral position against the rails, and the roll about the rail; the position along the rail stays
+ * unobserved. c_k and z are constants too, set in stages after phi: once init_frames images were accepted with phi
+ * (tilt corrected), the next init_frames images with both pipes of the pair give c and z by least squares from
+ * n_G^T (c_k p + z e_z - p_CinG) = 0, c_k = c +- pipe_spacing / 2 (the side assignment whose rails lie below the
+ * camera). Pipes of another pair (another row) keep only their direction row. Log rows init (phi) and init_pos
+ * (res_deg = c [m], sigma_deg = z [m]); point rows carry the pipe name with "@p".
+ * Honest weighting of the point rows: pos_sigma [m] is the deviation of the real rails from the constant c, z
+ * (sag, floor, spacing tolerance), added to R as (pos_sigma / |q_C|)^2 (upper bound: the full deviation normal to the
+ * edge plane). Such errors persist over metres, so pos_min_dist [m] adds point rows only after the camera has moved
+ * that far since the last accepted point rows (decimation: the filter cannot average a persistent error away);
+ * direction rows stay in every image. 0: off (every image, fit noise only).
+ *
+ * Outlier test: chi2_gate false uses every image (the chi2 is only logged); with an overconfident filter (IMU errors
+ * the model lacks) the test rejects good images once the constants phi, c, z make the rails an absolute reference.
+ * min_points leaves out rows with few edge points (column N).
+ *
  * Log column yaw_off_deg: the heading offset that explains the image's residuals alone, h^T S^-1 r / h^T S^-1 h
  * (h = H_theta R_GtoI e_z, the heading column), a diagnostic.
  */
@@ -77,6 +107,14 @@ public:
     bool init_check = true;                        ///< chi2 test of the initialisation (false: always applied)
     double fix_after = 0.0;                        ///< fix phi this long [s] after its initialisation, 0: never
     int fix_min_accepted = 15;                     ///< and only after this many accepted images since the initialisation
+    bool init_direct = false;                      ///< phi (and c, z) as constants from the first images, never a state
+    int init_frames = 10;                          ///< images averaged for the direct initialisation
+    bool model_b = false;                          ///< Model B: also the plane through the pipe axis (position)
+    double pipe_spacing = 0.55;                    ///< distance between the two pipe axes of a pair [m]
+    bool chi2_gate = true;                         ///< chi2 test per image (false: every image is used, chi2 only logged)
+    int min_points = 0;                            ///< rows with fewer edge points (column N) are not used
+    double pos_sigma = 0.0;                        ///< Model B: rail geometry deviation in R of the point rows [m]
+    double pos_min_dist = 0.0;                     ///< Model B: camera travel between point-row updates [m], 0: every image
   };
 
   explicit UpdaterRail(const Options &options);
@@ -110,6 +148,16 @@ private:
   /// condition on phi = phi_hat (update with residual 0) and marginalise it: phi becomes a constant
   void fix_phi(std::shared_ptr<State> state, double timestamp);
 
+  /// direct initialisation: collect phi from the image; true once phi is set (the image is then used for an update)
+  bool init_direct(std::shared_ptr<State> state, double timestamp, const std::vector<Row> &rows);
+
+  /// Model B: collect the image for the lateral offset and height of the pair; sets them after init_frames images
+  void init_position(std::shared_ptr<State> state, double timestamp, const std::vector<Row> &rows);
+
+  /// phi of each pipe from its plane and gravity (n x up_C) with the current attitude; empty if the image fails
+  /// the initialisation checks (two pipes, agreement, edge points, plane not horizontal)
+  std::vector<double> pipe_directions(std::shared_ptr<State> state, double timestamp, const std::vector<Row> &rows);
+
   void log(const std::shared_ptr<State> &state, double t, const char *what, const std::string &pipe, double res, double sigma,
            double chi2, double thr, int accepted, double gauge, double yaw_off = NAN);
 
@@ -126,6 +174,19 @@ private:
   double _init_t = -1.0;            ///< stamp of the last initialisation
   int _acc_since_init = 0;          ///< accepted images since the last initialisation
   size_t _n_fix = 0;
+  std::vector<double> _init_phis;   ///< direct initialisation: phi of the images collected so far
+  bool _force_update = false;       ///< update the next image without the chi2 test (direct init, init_check false)
+  // Model B
+  std::string _pos_names[2];        ///< the two pipes of the pair being initialised
+  Eigen::Matrix2d _pos_A[2];        ///< normal equations of c, z for both side assignments
+  Eigen::Vector2d _pos_b[2];
+  int _pos_n = 0;                   ///< images collected
+  double _pos_cam_z = 0.0;          ///< sum of the camera heights of those images
+  std::map<std::string, double> _offset; ///< lateral offset c_k of each pipe axis [m]
+  double _z_rail = 0.0;             ///< height of the pipe axes [m]
+  bool _have_last_pos = false;      ///< a point-row update happened since the position init
+  Eigen::Vector3d _last_pos_p;      ///< camera position at that update (decimation, pos_min_dist)
+  size_t _n_pos_updates = 0;        ///< images whose point rows were used
 };
 
 } // namespace ov_msckf

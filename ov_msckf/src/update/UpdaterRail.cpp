@@ -42,6 +42,9 @@ std::vector<std::string> split(const std::string &line) {
   return out;
 }
 
+/// a rail direction difference wrapped to [-pi/2, pi/2) (a rail has no orientation)
+double wrap_half(double a) { return a - M_PI * std::floor(a / M_PI + 0.5); }
+
 /// angle between two rail directions, modulo pi (a rail has no orientation), a, b in rad
 double dir_diff(double a, double b) {
   double d = std::fmod(std::fabs(a - b), M_PI);
@@ -104,8 +107,20 @@ UpdaterRail::UpdaterRail(const Options &options) : _opt(options) {
   PRINT_INFO(GREEN "[RAIL]: re-init after %.2f s of rejections (0: off)\n" RESET, _opt.reinit_after);
   PRINT_INFO(GREEN "[RAIL]: initialisation: at least %d edge points per pipe, chi2 test %s\n" RESET, _opt.init_min_points,
              _opt.init_check ? "on" : "off");
-  PRINT_INFO(GREEN "[RAIL]: phi fixed %.2f s after the initialisation (>= %d accepted images, 0 s: never)\n" RESET,
-             _opt.fix_after, _opt.fix_min_accepted);
+  PRINT_INFO(GREEN "[RAIL]: chi2 gate %s, rows need >= %d edge points\n" RESET, _opt.chi2_gate ? "on" : "off (logged only)",
+             _opt.min_points);
+  if (_opt.init_direct) {
+    PRINT_INFO(GREEN "[RAIL]: model %s, phi%s constant from the mean of %d images (direct initialisation, never a state), "
+                     "pipe spacing %.3f m (model B)\n" RESET,
+               _opt.model_b ? "B" : "A", _opt.model_b ? ", c, z" : "", _opt.init_frames, _opt.pipe_spacing);
+    if (_opt.model_b) {
+      PRINT_INFO(GREEN "[RAIL]: model B point rows: rail geometry sigma %.3f m in R, every %.2f m of travel (0: every image)\n" RESET,
+                 _opt.pos_sigma, _opt.pos_min_dist);
+    }
+  } else {
+    PRINT_INFO(GREEN "[RAIL]: phi fixed %.2f s after the initialisation (>= %d accepted images, 0 s: never)\n" RESET,
+               _opt.fix_after, _opt.fix_min_accepted);
+  }
   if (!_opt.log_file.empty()) {
     _log.open(_opt.log_file, std::ofstream::out | std::ofstream::trunc);
     if (_log)
@@ -116,8 +131,9 @@ UpdaterRail::UpdaterRail(const Options &options) : _opt(options) {
 }
 // destructor
 UpdaterRail::~UpdaterRail() {
-  PRINT_INFO("[RAIL]: %zu images with rail rows, %zu rows, %zu accepted, phi %s, %zu fixes, %zu re-inits\n", _frames,
-             _rows_seen, _rows_accepted, _fixed ? "fixed" : (_phi ? "initialised" : "not initialised"), _n_fix, _n_reinit);
+  PRINT_INFO("[RAIL]: %zu images with rail rows, %zu rows, %zu accepted, phi %s, %zu fixes, %zu re-inits, %zu point-row images\n",
+             _frames, _rows_seen, _rows_accepted, _fixed ? "fixed" : (_phi ? "initialised" : "not initialised"), _n_fix,
+             _n_reinit, _n_pos_updates);
 }
 
 void UpdaterRail::log(const std::shared_ptr<State> &state, double t, const char *what, const std::string &pipe, double res, double sigma,
@@ -152,11 +168,24 @@ bool UpdaterRail::update(std::shared_ptr<State> state, double timestamp) {
   auto clone_it = state->_clones_IMU.find(timestamp);
   if (clone_it == state->_clones_IMU.end() || state->_calib_IMUtoCAM.find(_opt.cam_id) == state->_calib_IMUtoCAM.end())
     return false;
-  const std::vector<Row> &rows = it->second; //image with pipe data
+  // rows of this image with enough edge points (min_points); the initialisation has its own minimum
+  std::vector<Row> rows;
+  for (const Row &row : it->second)
+    if (row.N >= _opt.min_points)
+      rows.push_back(row);
+  if (rows.empty())
+    return false;
   _frames++;
   _rows_seen += rows.size();
-  if (!_phi && !_fixed)
-    return try_initialize(state, timestamp, rows);
+  if (!_phi && !_fixed) {
+    if (!_opt.init_direct)
+      return try_initialize(state, timestamp, rows);
+    if (!init_direct(state, timestamp, rows))
+      return false; // still collecting: this image is used for the update once phi is set
+  }
+  // Model B: lateral offset and height once the tilt is corrected (init_frames accepted images with phi)
+  if (_opt.model_b && _fixed && _offset.empty() && _acc_since_init >= _opt.init_frames)
+    init_position(state, timestamp, rows);
 
   std::shared_ptr<PoseJPL> clone = clone_it->second;
   const Eigen::Matrix3d R_GtoI = clone->Rot();
@@ -174,18 +203,51 @@ bool UpdaterRail::update(std::shared_ptr<State> state, double timestamp) {
   const int nx = _fixed ? 6 : 7;
   const Eigen::MatrixXd P = StateHelper::get_marginal_covariance(state, order);
 
-  // all pipes of the image as one measurement: residuals, Jacobians, noise
-  const int m = (int)rows.size();
+  // all pipes of the image as one measurement: residuals, Jacobians, noise. A direction row per pipe, Model B adds
+  // a point row per pipe whose axis position is known (after init_position)
+  const int np = (int)rows.size();
+  const Eigen::Vector3d p_IinC = state->_calib_IMUtoCAM.at(_opt.cam_id)->pos();
+  const Eigen::Vector3d p_CinG = clone->pos() - R_GtoI.transpose() * R_ItoC.transpose() * p_IinC;
+  // decimation: point rows only after pos_min_dist of camera travel since the last accepted point rows
+  const bool pos_due = !_have_last_pos || _opt.pos_min_dist <= 0.0 || (p_CinG - _last_pos_p).norm() >= _opt.pos_min_dist;
+  std::vector<int> point_rows; // pipes with a point row
+  if (_opt.model_b && _fixed && pos_due)
+    for (int k = 0; k < np; k++)
+      if (_offset.count(rows[k].pipe))
+        point_rows.push_back(k);
+  const int m = np + (int)point_rows.size();
   Eigen::MatrixXd H = Eigen::MatrixXd::Zero(m, nx);
-  Eigen::VectorXd res(m); // one residual per pipe (mostly 2)
-  Eigen::MatrixXd R = Eigen::MatrixXd::Zero(m, m); // independent R matrix (diagonals get filled)
-  for (int k = 0; k < m; k++) {
+  Eigen::VectorXd res(m);
+  Eigen::MatrixXd R = Eigen::MatrixXd::Zero(m, m);
+  std::vector<std::string> names(m);
+  for (int k = 0; k < np; k++) {
     const Row &row = rows[k];
     H.block<1, 3>(k, 0) = row.n.transpose() * R_ItoC * skew_a; // H_theta (orientation) (1x3)
     if (!_fixed)
       H(k, 6) = row.n.dot(dphi_C); // H_phi
     res(k) = -row.n.dot(d_C);
     R(k, k) = d_C.dot(row.C * d_C) + _opt.sigma_m * _opt.sigma_m; //constructing R with cov(n) and sigma_m
+    names[k] = row.pipe;
+  }
+  if (!point_rows.empty()) {
+    const Eigen::Vector3d p_IinG = clone->pos();
+    const Eigen::Vector3d dG = rail_dir(phi), pG = rail_perp(phi);
+    for (size_t j = 0; j < point_rows.size(); j++) {
+      const int k = point_rows[j], i = np + (int)j;
+      const Row &row = rows[k];
+      // axis point closest to the camera (the residual does not depend on the point along the axis)
+      const Eigen::Vector3d q = _offset.at(row.pipe) * pG + _z_rail * Eigen::Vector3d::UnitZ() + dG.dot(p_CinG) * dG;
+      const Eigen::Vector3d v = R_GtoI * (q - p_IinG); // IMU frame
+      const Eigen::Vector3d q_C = R_ItoC * v + p_IinC;
+      const double L = q_C.norm();
+      const Eigen::Vector3d u = q_C / L;
+      H.block<1, 3>(i, 0) = row.n.transpose() * R_ItoC * skew_x(v) / L;
+      H.block<1, 3>(i, 3) = -row.n.transpose() * R_ItoC * R_GtoI / L;
+      res(i) = -row.n.dot(u);
+      R(i, i) = u.dot(row.C * u) + _opt.sigma_m * _opt.sigma_m + std::pow(_opt.pos_sigma / L, 2);
+      R(k, i) = R(i, k) = d_C.dot(row.C * u); // both rows use the same normal
+      names[i] = row.pipe + "@p";
+    }
   }
   
   // Gating and Update
@@ -197,7 +259,10 @@ bool UpdaterRail::update(std::shared_ptr<State> state, double timestamp) {
   const Eigen::LLT<Eigen::MatrixXd> llt(S);
   const double chi2 = res.dot(llt.solve(res)); //mahalanobis distance with cholesky composition (S is symmetric and positive semidefinit)
   const double thr = _opt.chi2_multiplier * chi2_95(m); //95% check
-  const bool ok = chi2 <= thr;
+  const bool forced = _force_update; // first image after a direct initialisation, without its chi2 test
+  _force_update = false;
+  // without the gate every image is used (no outliers in the oracle data); chi2 is then only logged
+  const bool ok = forced || !_opt.chi2_gate || chi2 <= thr;
 
   // diagnostic: heading offset that explains the residuals alone (h: residual of a unit heading error)
   const Eigen::VectorXd h_yaw = H.leftCols(3) * ez_I;
@@ -205,13 +270,18 @@ bool UpdaterRail::update(std::shared_ptr<State> state, double timestamp) {
   const double e_yaw = Si_h.dot(res) / Si_h.dot(h_yaw);
   for (int k = 0; k < m; k++) {
     const double gauge = _fixed ? NAN : (H.block<1, 3>(k, 0) * ez_I)(0) + H(k, 6);
-    log(state, timestamp, "update", rows[k].pipe, res(k), std::sqrt(R(k, k)), chi2, thr, ok, gauge, e_yaw);
+    log(state, timestamp, forced ? "update_init" : "update", names[k], res(k), std::sqrt(R(k, k)), chi2, thr, ok, gauge, e_yaw);
   }
   if (!ok) {
     return on_reject(state, timestamp); // true if a re-initialisation changed the state
   }
   StateHelper::EKFUpdate(state, order, H, res, R);
   _rows_accepted += m;
+  if (!point_rows.empty()) {
+    _have_last_pos = true;
+    _last_pos_p = p_CinG;
+    _n_pos_updates++;
+  }
   _streak = 0;
   _acc_since_init++;
   if (!_fixed && _opt.fix_after > 0.0 && timestamp - _init_t >= _opt.fix_after && _acc_since_init >= _opt.fix_min_accepted)
@@ -262,17 +332,22 @@ void UpdaterRail::reset_phi(std::shared_ptr<State> state, double timestamp, cons
   _phi = nullptr;
   _streak = 0;
   _n_reinit++;
+  _init_phis.clear();
+  _force_update = false;
+  _offset.clear();
+  _have_last_pos = false;
+  _pos_n = 0;
   PRINT_INFO(YELLOW "[RAIL]: %s at %.3f s, phi removed, initialising again\n" RESET, what, timestamp);
 }
 
-bool UpdaterRail::try_initialize(std::shared_ptr<State> state, double timestamp, const std::vector<Row> &rows) {
+std::vector<double> UpdaterRail::pipe_directions(std::shared_ptr<State> state, double timestamp, const std::vector<Row> &rows) {
   if (rows.size() < 2)
-    return false; // wait for a frame with both pipes: the second one checks the first
+    return {}; // wait for a frame with both pipes: the second one checks the first
   // wait for long pipe pieces: as the pipes come into view (row start, after a gap) an image fixes the tilt across
   // the rail only to ~0.15 deg, a second later to ~0.014 deg; initialising on a weak image lets a large tilt error in
   for (const Row &row : rows)
     if (row.N < _opt.init_min_points)
-      return false;
+      return {};
   std::shared_ptr<PoseJPL> clone = state->_clones_IMU.at(timestamp);
   const Eigen::Matrix3d R_GtoI = clone->Rot();
   const Eigen::Matrix3d R_ItoC = state->_calib_IMUtoCAM.at(_opt.cam_id)->Rot();
@@ -280,11 +355,10 @@ bool UpdaterRail::try_initialize(std::shared_ptr<State> state, double timestamp,
 
   // direction of each pipe from its plane and gravity: horizontal and in the plane -> d_C ~ n x up_C
   std::vector<double> phis;
-  // each pipe is checked
   for (const Row &row : rows) {
     Eigen::Vector3d d_C = row.n.cross(up_C);
     if (d_C.norm() < 0.1)
-      return false; // plane nearly horizontal: camera at rail height
+      return {}; // plane nearly horizontal: camera at rail height
     const Eigen::Vector3d d_G = R_GtoI.transpose() * R_ItoC.transpose() * d_C.normalized();
     phis.push_back(std::atan2(d_G(1), d_G(0)));
   }
@@ -292,9 +366,107 @@ bool UpdaterRail::try_initialize(std::shared_ptr<State> state, double timestamp,
   for (size_t k = 1; k < phis.size(); k++) {
     if (dir_diff(phis[0], phis[k]) > _opt.init_max_disagreement) {
       log(state, timestamp, "init_disagree", rows[k].pipe, dir_diff(phis[0], phis[k]), 0, NAN, NAN, 0, NAN);
-      return false;
+      return {};
     }
   }
+  return phis;
+}
+
+bool UpdaterRail::init_direct(std::shared_ptr<State> state, double timestamp, const std::vector<Row> &rows) {
+  const std::vector<double> phis = pipe_directions(state, timestamp, rows);
+  if (phis.empty())
+    return false;
+  double phi_img = phis[0]; // mean of the pipes, modulo pi
+  for (size_t k = 1; k < phis.size(); k++)
+    phi_img += wrap_half(phis[k] - phis[0]) / (double)phis.size();
+  _init_phis.push_back(phi_img);
+  if ((int)_init_phis.size() < std::max(1, _opt.init_frames))
+    return false;
+  double mean = 0.0;
+  for (double p : _init_phis)
+    mean += wrap_half(p - _init_phis[0]) / (double)_init_phis.size();
+  double spread = 0.0;
+  for (double p : _init_phis)
+    spread = std::max(spread, std::fabs(wrap_half(p - _init_phis[0] - mean)));
+  _phi_fixed = _init_phis[0] + mean;
+  _fixed = true;
+  _init_phis.clear();
+  _init_t = timestamp;
+  _acc_since_init = 0;
+  _force_update = !_opt.init_check;
+  _offset.clear();
+  _have_last_pos = false;
+  _pos_n = 0;
+  // res_deg: largest deviation of an image from the mean
+  log(state, timestamp, "init", rows[0].pipe, spread, NAN, NAN, NAN, _opt.init_frames, NAN);
+  PRINT_INFO(GREEN "[RAIL]: phi set to %.4f deg from %d images (largest deviation %.4f deg), a constant\n" RESET,
+             _phi_fixed * 180.0 / M_PI, _opt.init_frames, spread * 180.0 / M_PI);
+  return true;
+}
+
+void UpdaterRail::init_position(std::shared_ptr<State> state, double timestamp, const std::vector<Row> &rows) {
+  if (rows.size() != 2)
+    return;
+  for (const Row &row : rows)
+    if (row.N < _opt.init_min_points)
+      return;
+  if (_pos_n == 0) {
+    _pos_names[0] = rows[0].pipe;
+    _pos_names[1] = rows[1].pipe;
+    for (int a = 0; a < 2; a++) {
+      _pos_A[a].setZero();
+      _pos_b[a].setZero();
+    }
+    _pos_cam_z = 0.0;
+  }
+  const Row *r[2] = {nullptr, nullptr};
+  for (const Row &row : rows)
+    for (int j = 0; j < 2; j++)
+      if (row.pipe == _pos_names[j])
+        r[j] = &row;
+  if (!r[0] || !r[1])
+    return; // another pair: wait for the first one
+  std::shared_ptr<PoseJPL> clone = state->_clones_IMU.at(timestamp);
+  const Eigen::Matrix3d R_GtoI = clone->Rot();
+  const Eigen::Matrix3d R_ItoC = state->_calib_IMUtoCAM.at(_opt.cam_id)->Rot();
+  const Eigen::Vector3d p_CinG = clone->pos() - R_GtoI.transpose() * R_ItoC.transpose() * state->_calib_IMUtoCAM.at(_opt.cam_id)->pos();
+  const Eigen::Vector3d pG = rail_perp(_phi_fixed);
+  // n_G^T (c_k p + z e_z - p_CinG) = 0 with c_k = c + s_k w / 2, for both side assignments s = (+1, -1), (-1, +1)
+  for (int a = 0; a < 2; a++) {
+    for (int j = 0; j < 2; j++) {
+      const double s_k = ((j == 0) == (a == 0)) ? 1.0 : -1.0;
+      const Eigen::Vector3d n_G = R_GtoI.transpose() * R_ItoC.transpose() * r[j]->n;
+      const Eigen::Vector2d row(n_G.dot(pG), n_G(2));
+      const double rhs = n_G.dot(p_CinG) - n_G.dot(pG) * s_k * 0.5 * _opt.pipe_spacing;
+      _pos_A[a] += row * row.transpose();
+      _pos_b[a] += row * rhs;
+    }
+  }
+  _pos_cam_z += p_CinG(2);
+  if (++_pos_n < std::max(1, _opt.init_frames))
+    return;
+  // the rails lie below the camera only for the right assignment (the other one crosses the rays above it)
+  Eigen::Vector2d x[2];
+  for (int a = 0; a < 2; a++)
+    x[a] = _pos_A[a].ldlt().solve(_pos_b[a]);
+  const int a = x[0](1) < x[1](1) ? 0 : 1;
+  const double s0 = a == 0 ? 1.0 : -1.0;
+  _offset[_pos_names[0]] = x[a](0) + s0 * 0.5 * _opt.pipe_spacing;
+  _offset[_pos_names[1]] = x[a](0) - s0 * 0.5 * _opt.pipe_spacing;
+  _z_rail = x[a](1);
+  // res_deg / sigma_deg: c / z [m] (log converts rad to deg, so pass them pre-scaled)
+  log(state, timestamp, "init_pos", _pos_names[0], x[a](0) * M_PI / 180.0, _z_rail * M_PI / 180.0, NAN, NAN, _pos_n, NAN);
+  PRINT_INFO(GREEN "[RAIL]: rail pair %s/%s at lateral offset %.3f m, height %.3f m (camera %.3f m above), %d images\n" RESET,
+             _pos_names[0].c_str(), _pos_names[1].c_str(), x[a](0), _z_rail, _pos_cam_z / _pos_n - _z_rail, _pos_n);
+}
+
+bool UpdaterRail::try_initialize(std::shared_ptr<State> state, double timestamp, const std::vector<Row> &rows) {
+  const std::vector<double> phis = pipe_directions(state, timestamp, rows);
+  if (phis.empty())
+    return false;
+  std::shared_ptr<PoseJPL> clone = state->_clones_IMU.at(timestamp);
+  const Eigen::Matrix3d R_GtoI = clone->Rot();
+  const Eigen::Matrix3d R_ItoC = state->_calib_IMUtoCAM.at(_opt.cam_id)->Rot();
   const double phi0 = phis[0];
 
   // linearise at phi0, whiten every row (initialize needs isotropic noise)
