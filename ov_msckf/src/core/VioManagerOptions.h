@@ -163,6 +163,22 @@ struct VioManagerOptions {
   /// OASIS: Model B, camera travel between point-row updates [m] (0: every image)
   double rail_pos_min_dist = 0.0;
 
+  /// OASIS: camera travel between direction-row updates [m] after the initialisation (0: every image)
+  double rail_dir_min_dist = 0.0;
+
+  /// OASIS: phi as a Schmidt (consider) state with this prior std [deg] after the direct init (0: an exact constant)
+  double rail_phi_schmidt_sigma_deg = 0.0;
+
+  /// OASIS: rotation of the rail measurements against the camera as a 3-axis Schmidt state, prior std per axis [deg] (0: off)
+  double rail_bias_schmidt_sigma_deg = 0.0;
+
+  /// OASIS: rail line (phi, Model B: c, z) after the direct init: const, schmidt (consider states) or estimate (states),
+  /// correlated with the pose at the initialisation
+  std::string rail_line_state = "const";
+
+  /// OASIS: rail_line_state schmidt / estimate: init noise of c, z beyond the pose coupling [m]
+  double rail_line_init_sigma = 0.005;
+
 
   /**
    * @brief This function will load print out all estimator settings loaded.
@@ -203,6 +219,11 @@ struct VioManagerOptions {
       parser->parse_config("rail_min_points", rail_min_points, false);
       parser->parse_config("rail_pos_sigma", rail_pos_sigma, false);
       parser->parse_config("rail_pos_min_dist", rail_pos_min_dist, false);
+      parser->parse_config("rail_dir_min_dist", rail_dir_min_dist, false);
+      parser->parse_config("rail_phi_schmidt_sigma_deg", rail_phi_schmidt_sigma_deg, false);
+      parser->parse_config("rail_bias_schmidt_sigma_deg", rail_bias_schmidt_sigma_deg, false);
+      parser->parse_config("rail_line_state", rail_line_state, false);
+      parser->parse_config("rail_line_init_sigma", rail_line_init_sigma, false);
     }
     PRINT_DEBUG("  - dt_slam_delay: %.1f\n", dt_slam_delay);
     PRINT_DEBUG("  - zero_velocity_update: %d\n", try_zupt);

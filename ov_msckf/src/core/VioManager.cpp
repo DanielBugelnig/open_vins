@@ -183,6 +183,14 @@ VioManager::VioManager(VioManagerOptions &params_) : thread_init_running(false),
     ropt.min_points = params.rail_min_points;
     ropt.pos_sigma = params.rail_pos_sigma;
     ropt.pos_min_dist = params.rail_pos_min_dist;
+    ropt.dir_min_dist = params.rail_dir_min_dist;
+    ropt.phi_schmidt_sigma = params.rail_phi_schmidt_sigma_deg * M_PI / 180.0;
+    ropt.bias_schmidt_sigma = params.rail_bias_schmidt_sigma_deg * M_PI / 180.0;
+    ropt.line_state = params.rail_line_state == "schmidt" ? 1 : params.rail_line_state == "estimate" ? 2 : 0;
+    if (params.rail_line_state != "const" && ropt.line_state == 0)
+      PRINT_WARNING(YELLOW "[RAIL]: unknown rail_line_state '%s' (const, schmidt, estimate), using const\n" RESET,
+                    params.rail_line_state.c_str());
+    ropt.line_init_sigma = params.rail_line_init_sigma;
     if (ropt.model_b && !ropt.init_direct) {
       PRINT_WARNING(YELLOW "[RAIL]: model B needs the direct initialisation, rail_init_direct set to true\n" RESET);
       ropt.init_direct = true;
