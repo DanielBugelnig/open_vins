@@ -115,7 +115,7 @@ void StateHelper::EKFPropagation(std::shared_ptr<State> state, const std::vector
 }
 
 void StateHelper::EKFUpdate(std::shared_ptr<State> state, const std::vector<std::shared_ptr<Type>> &H_order, const Eigen::MatrixXd &H,
-                            const Eigen::VectorXd &res, const Eigen::MatrixXd &R) {
+                            const Eigen::VectorXd &res, const Eigen::MatrixXd &R, const std::vector<std::shared_ptr<Type>> &schmidt) {
 
   //==========================================================
   //==========================================================
@@ -164,8 +164,21 @@ void StateHelper::EKFUpdate(std::shared_ptr<State> state, const std::vector<std:
   // Eigen::MatrixXd K = M_a * S.inverse();
 
   // Update Covariance
-  state->_Cov.triangularView<Eigen::Upper>() -= K * M_a.transpose();
-  state->_Cov = state->_Cov.selfadjointView<Eigen::Upper>();
+  if (schmidt.empty()) {
+    state->_Cov.triangularView<Eigen::Upper>() -= K * M_a.transpose();
+    state->_Cov = state->_Cov.selfadjointView<Eigen::Upper>();
+  } else {
+    // OASIS: Schmidt update. With the gain rows of the consider variables c set to zero, the Joseph form
+    // (I-KH)P(I-KH)^T + KRK^T gives P - M S^-1 M^T except in the (c, c) block, which stays unchanged.
+    Eigen::MatrixXd dP = K * M_a.transpose();
+    for (const auto &a : schmidt)
+      for (const auto &b : schmidt)
+        dP.block(a->id(), b->id(), a->size(), b->size()).setZero();
+    state->_Cov -= dP;
+    state->_Cov = 0.5 * (state->_Cov + state->_Cov.transpose()).eval();
+    for (const auto &a : schmidt)
+      K.block(a->id(), 0, a->size(), K.cols()).setZero(); // never corrected
+  }
   // Cov -= K * M_a.transpose();
   // Cov = 0.5*(Cov+Cov.transpose());
 

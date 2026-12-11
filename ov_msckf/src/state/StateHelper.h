@@ -84,9 +84,12 @@ public:
    * @param H Condensed Jacobian of updating measurement
    * @param res Residual of updating measurement
    * @param R Updating measurement covariance
+   * @param schmidt OASIS: Schmidt (consider) variables: no gain (never corrected), their own covariance block unchanged,
+   *        their cross-covariances with the other variables updated (Schmidt 1966; Geneva et al. 2019). Empty: plain EKF.
    */
   static void EKFUpdate(std::shared_ptr<State> state, const std::vector<std::shared_ptr<ov_type::Type>> &H_order, const Eigen::MatrixXd &H,
-                        const Eigen::VectorXd &res, const Eigen::MatrixXd &R);
+                        const Eigen::VectorXd &res, const Eigen::MatrixXd &R,
+                        const std::vector<std::shared_ptr<ov_type::Type>> &schmidt = {});
 
   /**
    * @brief This will set the initial covaraince of the specified state elements.
