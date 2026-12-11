@@ -9,3 +9,6 @@ doxgen_generated
 doc
 .vscode
 __pycache__/
+# OASIS experiment configs (variants of the px4_starling2_* base configs, generated per experiment plan) stay local;
+# the base configs already tracked are not affected
+config/px4_starling2_*/
